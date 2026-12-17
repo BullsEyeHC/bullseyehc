@@ -1,0 +1,82 @@
+name: Pre-release website QA
+on:
+  push:
+    branches: [release-qa-dec16-2026]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Prepare test browser
+        run: |
+          npm install --no-save --ignore-scripts playwright lighthouse
+          test -x /usr/bin/google-chrome
+          python3 -m http.server 8765 --bind 127.0.0.1 > /tmp/site-server.log 2>&1 &
+          echo $! > /tmp/site-server.pid
+      - name: Browser interaction and local link checks
+        run: |
+          node --input-type=module <<'JS'
+          import { chromium } from 'playwright';
+          import assert from 'node:assert/strict';
+          const site='http://127.0.0.1:8765';
+          const paths=['/','/ai-machine-learning-recruiting.html','/technical-executive-search.html','/software-engineering-recruiting.html','/data-engineering-analytics-recruiting.html','/cloud-infrastructure-recruiting.html','/cybersecurity-recruiting.html','/ot-security-recruiting.html'];
+          const browser=await chromium.launch({executablePath:'/usr/bin/google-chrome',headless:true});
+          for(const viewport of [{width:1440,height:900},{width:385,height:812}]){
+            const page=await browser.newPage({viewport});
+            for(const path of paths){
+              const errors=[];
+              const listener=e=>errors.push(e.message);
+              page.on('pageerror',listener);
+              const response=await page.goto(site+path);
+              assert.equal(response.status(),200,path);
+              assert.equal(await page.locator('h1').count(),1,path);
+              assert.equal(await page.locator('meta[name=robots][content*="noindex"]').count(),0,path);
+              await page.evaluate(async()=>{for(const img of document.images){img.loading='eager';await img.decode()}});
+              assert(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+2),path+' horizontal overflow');
+              const links=await page.locator('a[href]').evaluateAll(as=>as.map(a=>a.getAttribute('href')));
+              for(const h of links){
+                if(h.startsWith('#')&&h.length>1){assert(await page.evaluate(id=>document.getElementById(id)!==null,h.slice(1)),path+' '+h);}
+                const u=new URL(h,site+path);
+                if((u.origin===site||u.host==='www.bullseyehc.com')&&u.pathname.endsWith('.html')){assert(paths.includes(u.pathname),path+' invalid local link '+h);}
+              }
+              if(path==='/'){
+                if(viewport.width<980){await page.getByRole('button',{name:'Menu',exact:true}).click();await page.getByRole('link',{name:'About Jack',exact:true}).click();assert.equal(await page.getByRole('button',{name:'Menu',exact:true}).getAttribute('aria-expanded'),'false');await page.getByRole('button',{name:'Menu',exact:true}).click();}
+                await page.getByRole('link',{name:'Talk to Jack',exact:true}).click();
+                assert.equal(new URL(page.url()).hash,'#contact');
+              }
+              await page.getByRole('link',{name:'Email Jack',exact:true}).click();
+              await page.locator('dialog[open]').waitFor();
+              assert.equal(await page.locator('dialog input').inputValue(),'jponte@bullseyehc.com');
+              await page.keyboard.press('Escape');
+              assert.equal(await page.locator('dialog[open]').count(),0);
+              assert.equal(errors.length,0,JSON.stringify(errors));
+              page.off('pageerror',listener);
+              console.log('PASS',viewport.width,path,'image decode, link/screen width, contact dialog and Escape');
+            }
+            await page.close();
+          }
+          await browser.close();
+          JS
+      - name: Lighthouse mobile and desktop
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
+        run: |
+          set -e
+          for PAGE in index.html ai-machine-learning-recruiting.html technical-executive-search.html; do
+            for MODE in mobile desktop; do
+              for RUN in 1 2; do
+                FLAGS=""
+                if [ "$MODE" = desktop ]; then FLAGS="--preset=desktop"; fi
+                npx --no-install lighthouse "http://127.0.0.1:8765/$PAGE" $FLAGS --quiet --chrome-flags="--headless --no-sandbox" --only-categories=performance,accessibility,best-practices,seo --output=json --output-path="/tmp/lh-$PAGE-$MODE-$RUN.json"
+                node -e 'const r=require(process.argv[1]);const c=r.categories;console.log(process.argv[1],JSON.stringify(Object.fromEntries(Object.entries(c).map(([k,v])=>[k,Math.round(v.score*100)]))),"LCP",r.audits["largest-contentful-paint"].displayValue,"CLS",r.audits["cumulative-layout-shift"].displayValue);if(Object.values(c).some(v=>v.score<0.9))process.exit(1)' "/tmp/lh-$PAGE-$MODE-$RUN.json"
+              done
+            done
+          done
